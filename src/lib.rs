@@ -1,0 +1,264 @@
+mod extract;
+mod view;
+
+use extract::{Page, Post, read};
+use serde::{Deserialize, Serialize};
+use worker::*;
+
+const INSTAGRAM: &str = "https://www.instagram.com";
+const HOUR: u64 = 3600;
+/// Failed lookups are remembered briefly, so retries stay few but recovery is quick.
+const FAILED_TTL: u64 = 60;
+
+/// What KV holds for a post ID. No post means Instagram says it was removed.
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    post: Option<Post>,
+    /// Unix seconds.
+    expires: u64,
+}
+
+/// Splits an absolute URL into host, path and query (with its `?`).
+/// The `url` crate would nearly double the binary, and with it the Worker's startup time.
+fn split_url(url: &str) -> Option<(&str, &str, &str)> {
+    let rest = url.split_once("://")?.1;
+    let rest = rest.split('#').next()?;
+    let (rest, query) = rest.split_at(rest.find('?').unwrap_or(rest.len()));
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    Some((host, path, query))
+}
+
+#[derive(Debug, PartialEq)]
+enum Route<'a> {
+    Post(&'a str),
+    Media(&'a str),
+    Share,
+    Other,
+}
+
+fn route(path: &str) -> Route<'_> {
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let valid = |code: &str| {
+        code.len() <= 64
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    match parts[..] {
+        ["share", _] | ["share", _, _] => Route::Share,
+        ["media", code] if valid(code) => Route::Media(code),
+        ["p" | "reel" | "reels" | "tv", code] | [_, "p" | "reel" | "reels" | "tv", code]
+            if valid(code) =>
+        {
+            Route::Post(code)
+        }
+        _ => Route::Other,
+    }
+}
+
+/// Instagram's media links carry their expiry in `oe`, as hex Unix seconds.
+fn media_expiry(media_url: &str) -> Option<u64> {
+    let query = media_url.split_once('?')?.1;
+    let oe = query.split('&').find_map(|p| p.strip_prefix("oe="))?;
+    u64::from_str_radix(oe, 16).ok()
+}
+
+fn entry_expiry(post: Option<&Post>, now: u64) -> u64 {
+    post.and_then(|p| media_expiry(&p.media_url))
+        .map_or(now + HOUR, |oe| oe - HOUR.min(oe))
+}
+
+fn now() -> u64 {
+    Date::now().as_millis() / 1000
+}
+
+async fn instagram(path: &str, method: Method) -> Result<Response> {
+    let headers = Headers::new();
+    // Browser user agents get an empty app shell; plain clients get the data.
+    headers.set("User-Agent", "MonoEmbed/1.0")?;
+    let mut init = RequestInit::new();
+    init.with_method(method)
+        .with_headers(headers)
+        .with_redirect(RequestRedirect::Manual);
+    let request = Request::new_with_init(&format!("{INSTAGRAM}{path}"), &init)?;
+    Fetch::Request(request).send().await
+}
+
+async fn fetch_post(code: &str) -> Result<Page> {
+    let path = format!("/p/{code}/embed/captioned/");
+    let mut response = instagram(&path, Method::Get).await?;
+    let status = response.status_code();
+    let page = read(&String::from_utf8_lossy(&response.bytes().await?));
+    let outcome = match &page {
+        Page::Found(_) => "found",
+        Page::Removed => "removed",
+        Page::Empty => "empty",
+    };
+    console_log!("instagram fetch {code}: {status} {outcome}");
+    Ok(page)
+}
+
+/// KV first, then Instagram. `None` means Instagram gave no usable answer.
+async fn load_post(code: &str, env: &Env, ctx: &Context) -> Result<Option<Entry>> {
+    let kv = env.kv("POSTS")?;
+    match kv.get(code).json::<Entry>().await {
+        Ok(Some(entry)) if entry.expires > now() => return Ok(Some(entry)),
+        Ok(_) => {}
+        Err(e) => console_error!("KV read failed: {e}"),
+    }
+
+    let post = match fetch_post(code).await {
+        Ok(Page::Found(mut post)) => {
+            // The host Instagram returns is a cache near this server, not near the viewer.
+            let Some((_, path, query)) = split_url(&post.media_url) else {
+                return Ok(None);
+            };
+            post.media_url = format!("https://scontent.cdninstagram.com{path}{query}");
+            Some(post)
+        }
+        Ok(Page::Removed) => None,
+        Ok(Page::Empty) => return Ok(None),
+        Err(e) => {
+            console_error!("instagram fetch {code} failed: {e}");
+            return Ok(None);
+        }
+    };
+    let expires = entry_expiry(post.as_ref(), now());
+    let entry = Entry { post, expires };
+    let ttl = expires.saturating_sub(now());
+    // KV refuses lifetimes under a minute.
+    if ttl >= 60 {
+        let (key, value) = (code.to_owned(), serde_json::to_string(&entry)?);
+        ctx.wait_until(async move {
+            let saved = match kv.put(&key, value) {
+                Ok(put) => put.expiration_ttl(ttl).execute().await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = saved {
+                console_error!("KV write failed: {e}");
+            }
+        });
+    }
+    Ok(Some(entry))
+}
+
+fn cached(mut response: Response, ttl: u64) -> Result<Response> {
+    let headers = response.headers_mut();
+    headers.set("Cache-Control", &format!("public, max-age={ttl}"))?;
+    Ok(response)
+}
+
+fn redirect(to: &str, ttl: u64) -> Result<Response> {
+    let mut response = Response::empty()?.with_status(302);
+    response.headers_mut().set("Location", to)?;
+    cached(response, ttl)
+}
+
+/// Finds the post behind a share link, as a path on this site.
+async fn resolve_share(path: &str) -> Result<Option<String>> {
+    let response = instagram(path, Method::Head).await?;
+    console_log!("instagram share {path}: {}", response.status_code());
+    let Some(location) = response.headers().get("Location")? else {
+        return Ok(None);
+    };
+    let path = split_url(&location).map_or(location.as_str(), |(_, path, _)| path);
+    Ok(match route(path) {
+        Route::Post(code) => Some(format!("/p/{code}/")),
+        _ => None,
+    })
+}
+
+#[event(fetch)]
+async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
+    let url = req.inner().url();
+    let (host, path, query) = split_url(&url).ok_or("bad request URL")?;
+    let original = format!("{INSTAGRAM}{path}{query}");
+
+    let (code, is_media) = match route(path) {
+        Route::Post(code) => (code, false),
+        Route::Media(code) => (code, true),
+        Route::Share => {
+            let found = resolve_share(path).await.unwrap_or_else(|e| {
+                console_error!("share lookup failed: {e}");
+                None
+            });
+            return match found {
+                Some(post) => redirect(&post, 24 * HOUR),
+                None => redirect(&original, FAILED_TTL),
+            };
+        }
+        Route::Other => return redirect(&original, HOUR),
+    };
+
+    let entry = load_post(code, &env, &ctx).await?;
+    let ttl = entry.as_ref().map_or(FAILED_TTL, |e| {
+        e.expires.saturating_sub(now()).max(FAILED_TTL)
+    });
+    let post = entry.as_ref().and_then(|e| e.post.as_ref());
+    if !is_media {
+        let origin = format!("https://{host}");
+        let html = view::page(code, &origin, post);
+        return cached(Response::from_html(html)?, ttl);
+    }
+    match post {
+        Some(post) => redirect(&post.media_url, ttl),
+        None => cached(Response::error("Media not found", 404)?, ttl),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes() {
+        for path in [
+            "/p/A-_1",
+            "/reel/A-_1/",
+            "/reels/A-_1",
+            "/tv/A-_1/",
+            "/nasa/reel/A-_1/",
+        ] {
+            assert_eq!(route(path), Route::Post("A-_1"), "{path}");
+        }
+        assert_eq!(route("/media/X"), Route::Media("X"));
+        assert_eq!(route("/share/reel/X/"), Route::Share);
+        assert_eq!(route("/share/X"), Route::Share);
+        for path in [
+            "/",
+            "/nasa/",
+            "/p/",
+            "/p/a%22b/",
+            "/p/a.b",
+            "/stories/nasa/123/",
+        ] {
+            assert_eq!(route(path), Route::Other, "{path}");
+        }
+    }
+
+    #[test]
+    fn splits_urls() {
+        assert_eq!(
+            split_url("https://h/p/X/?a=1#f"),
+            Some(("h", "/p/X/", "?a=1"))
+        );
+        assert_eq!(split_url("https://h?u=/x"), Some(("h", "", "?u=/x")));
+        assert_eq!(split_url("/p/X/"), None);
+    }
+
+    #[test]
+    fn entries_expire_an_hour_before_the_media_link() {
+        let mut post = Post {
+            username: "a".into(),
+            caption: String::new(),
+            media_url: "https://i/1.mp4?x=1&oe=6000&y=2".into(),
+            is_video: true,
+            width: None,
+            height: None,
+        };
+        assert_eq!(entry_expiry(Some(&post), 0), 0x6000 - HOUR);
+        post.media_url = "https://i/1.mp4".into();
+        assert_eq!(entry_expiry(Some(&post), 100), 100 + HOUR);
+        assert_eq!(entry_expiry(None, 100), 100 + HOUR);
+    }
+}

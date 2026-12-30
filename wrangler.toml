@@ -1,0 +1,20 @@
+name = "monoembed"
+main = "build/index.js"
+compatibility_date = "2026-12-15"
+workers_dev = false
+routes = [
+  { pattern = "monoinstagram.com", custom_domain = true },
+  { pattern = "www.monoinstagram.com", custom_domain = true },
+]
+
+[build]
+command = "worker-build --release"
+
+[cache]
+enabled = true
+
+[[kv_namespaces]]
+binding = "POSTS"
+
+[observability]
+enabled = true
