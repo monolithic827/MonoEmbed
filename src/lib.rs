@@ -6,9 +6,6 @@ use serde::{Deserialize, Serialize};
 use worker::*;
 
 const INSTAGRAM: &str = "https://www.instagram.com";
-const USER_AGENT: &str = "MonoEmbed/1.0";
-/// Without this, the normal post page leaves out the video.
-const ACCEPT: &str = "text/html,application/xhtml+xml";
 const HOUR: u64 = 3600;
 /// Failed lookups are remembered briefly, so retries stay few but recovery is quick.
 const FAILED_TTL: u64 = 60;
@@ -67,7 +64,9 @@ fn media_expiry(media_url: &str) -> Option<u64> {
 }
 
 fn entry_expiry(post: Option<&Post>, now: u64) -> u64 {
-    post.and_then(|p| media_expiry(&p.media_url))
+    // A withheld video is worth another try soon.
+    post.filter(|p| !p.video_withheld)
+        .and_then(|p| media_expiry(&p.media_url))
         .map_or(now + HOUR, |oe| oe - HOUR.min(oe))
 }
 
@@ -75,17 +74,23 @@ fn now() -> u64 {
     Date::now().as_millis() / 1000
 }
 
-async fn instagram(path: &str, method: Method) -> Result<Response> {
+async fn request(url: &str, method: Method) -> Result<Response> {
     let headers = Headers::new();
     // Browser user agents get an empty app shell; plain clients get the data.
-    headers.set("User-Agent", USER_AGENT)?;
-    headers.set("Accept", ACCEPT)?;
+    headers.set("User-Agent", "MonoEmbed/1.0")?;
+    // Without this, the normal post page leaves out the video.
+    headers.set("Accept", "text/html,application/xhtml+xml")?;
     let mut init = RequestInit::new();
     init.with_method(method)
         .with_headers(headers)
         .with_redirect(RequestRedirect::Manual);
-    let request = Request::new_with_init(&format!("{INSTAGRAM}{path}"), &init)?;
-    Fetch::Request(request).send().await
+    Fetch::Request(Request::new_with_init(url, &init)?)
+        .send()
+        .await
+}
+
+async fn instagram(path: &str, method: Method) -> Result<Response> {
+    request(&format!("{INSTAGRAM}{path}"), method).await
 }
 
 /// Fetches an Instagram page from another address, for when ours is rate limited. Costs credits.
@@ -97,14 +102,7 @@ async fn scrape_do(path: &str, env: &Env) -> Result<Response> {
         "https://api.scrape.do/?token={token}&url={target}\
          &customHeaders=true&disableRedirection=true&timeout=10000&retryTimeout=5000"
     );
-    let headers = Headers::new();
-    headers.set("User-Agent", USER_AGENT)?;
-    headers.set("Accept", ACCEPT)?;
-    let mut init = RequestInit::new();
-    init.with_headers(headers)
-        .with_redirect(RequestRedirect::Manual);
-    let request = Request::new_with_init(&url, &init)?;
-    Fetch::Request(request).send().await
+    request(&url, Method::Get).await
 }
 
 async fn read_page(
@@ -132,33 +130,39 @@ async fn read_page(
 }
 
 /// Instagram directly, then through Scrape.do if that gave nothing usable.
-async fn fetch_page(path: &str, read: fn(&str) -> Page, env: &Env) -> Result<Page> {
+async fn fetch_page(path: &str, read: fn(&str) -> Page, env: &Env) -> Page {
+    let failed = |e| {
+        console_error!("fetch {path} failed: {e}");
+        Page::Empty
+    };
     let direct = instagram(path, Method::Get).await;
-    match read_page("instagram", path, read, direct).await {
-        Ok(Page::Empty) => {}
-        Ok(page) => return Ok(page),
-        Err(e) => console_error!("instagram fetch {path} failed: {e}"),
+    let page = read_page("instagram", path, read, direct).await;
+    let page = page.unwrap_or_else(failed);
+    if page != Page::Empty {
+        return page;
     }
-    read_page("scrape.do", path, read, scrape_do(path, env).await).await
+    let scraped = scrape_do(path, env).await;
+    let page = read_page("scrape.do", path, read, scraped).await;
+    page.unwrap_or_else(failed)
 }
 
-async fn fetch_post(code: &str, env: &Env) -> Result<Page> {
-    let embed = fetch_page(&format!("/p/{code}/embed/captioned/"), read_embed, env).await?;
-    let incomplete = match &embed {
-        Page::Found(post) => post.video_withheld,
+/// The embed page, then the normal page if the embed lacks the post or its video.
+async fn fetch_post(code: &str, env: &Env) -> Page {
+    let embed = fetch_page(&format!("/p/{code}/embed/captioned/"), read_embed, env).await;
+    let done = match &embed {
+        Page::Found(post) => !post.video_withheld,
         // The embed also says "removed" for public posts that just can't be embedded.
-        Page::Removed => true,
-        Page::Empty => false,
+        Page::Removed => false,
+        Page::Empty => true,
     };
-    if !incomplete {
-        return Ok(embed);
+    if done {
+        return embed;
     }
-    // The normal page has more, but is bigger and rate limited more often.
+    // Not tried first, because it is bigger and rate limited more often.
     let page = fetch_page(&format!("/p/{code}/"), read_post_page, env).await;
-    match (page, embed) {
-        (Ok(Page::Found(post)), _) => Ok(Page::Found(post)),
-        (_, embed @ Page::Found(_)) => Ok(embed),
-        (page, _) => page,
+    match (&page, &embed) {
+        (Page::Removed | Page::Empty, Page::Found(_)) => embed,
+        _ => page,
     }
 }
 
@@ -172,7 +176,7 @@ async fn load_post(code: &str, env: &Env, ctx: &Context) -> Result<Option<Entry>
     }
 
     let post = match fetch_post(code, env).await {
-        Ok(Page::Found(mut post)) => {
+        Page::Found(mut post) => {
             // The host Instagram returns is a cache near this server, not near the viewer.
             let Some((_, path, query)) = split_url(&post.media_url) else {
                 return Ok(None);
@@ -180,12 +184,8 @@ async fn load_post(code: &str, env: &Env, ctx: &Context) -> Result<Option<Entry>
             post.media_url = format!("https://scontent.cdninstagram.com{path}{query}");
             Some(post)
         }
-        Ok(Page::Removed) => None,
-        Ok(Page::Empty) => return Ok(None),
-        Err(e) => {
-            console_error!("instagram fetch {code} failed: {e}");
-            return Ok(None);
-        }
+        Page::Removed => None,
+        Page::Empty => return Ok(None),
     };
     let expires = entry_expiry(post.as_ref(), now());
     let entry = Entry { post, expires };
@@ -337,6 +337,9 @@ mod tests {
             height: None,
         };
         assert_eq!(entry_expiry(Some(&post), 0), 0x6000 - HOUR);
+        post.video_withheld = true;
+        assert_eq!(entry_expiry(Some(&post), 0), HOUR);
+        post.video_withheld = false;
         post.media_url = "https://i/1.mp4".into();
         assert_eq!(entry_expiry(Some(&post), 100), 100 + HOUR);
         assert_eq!(entry_expiry(None, 100), 100 + HOUR);
