@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use worker::*;
 
 const INSTAGRAM: &str = "https://www.instagram.com";
+const USER_AGENT: &str = "MonoEmbed/1.0";
 const HOUR: u64 = 3600;
 /// Failed lookups are remembered briefly, so retries stay few but recovery is quick.
 const FAILED_TTL: u64 = 60;
@@ -75,7 +76,7 @@ fn now() -> u64 {
 async fn instagram(path: &str, method: Method) -> Result<Response> {
     let headers = Headers::new();
     // Browser user agents get an empty app shell; plain clients get the data.
-    headers.set("User-Agent", "MonoEmbed/1.0")?;
+    headers.set("User-Agent", USER_AGENT)?;
     let mut init = RequestInit::new();
     init.with_method(method)
         .with_headers(headers)
@@ -84,19 +85,52 @@ async fn instagram(path: &str, method: Method) -> Result<Response> {
     Fetch::Request(request).send().await
 }
 
-async fn fetch_post(code: &str) -> Result<Page> {
-    let path = format!("/p/{code}/embed/captioned/");
-    let mut response = instagram(&path, Method::Get).await?;
+/// Fetches an Instagram page from another address, for when ours is rate limited. Costs credits.
+async fn scrape_do(path: &str, env: &Env) -> Result<Response> {
+    let token = env.secret("SCRAPE_DO_TOKEN")?.to_string();
+    let target = js_sys::encode_uri_component(&format!("{INSTAGRAM}{path}"));
+    // Chat apps don't wait long for a preview, so neither do we.
+    let url = format!(
+        "https://api.scrape.do/?token={token}&url={target}\
+         &customHeaders=true&disableRedirection=true&timeout=10000&retryTimeout=5000"
+    );
+    let headers = Headers::new();
+    headers.set("User-Agent", USER_AGENT)?;
+    let mut init = RequestInit::new();
+    init.with_headers(headers)
+        .with_redirect(RequestRedirect::Manual);
+    let request = Request::new_with_init(&url, &init)?;
+    Fetch::Request(request).send().await
+}
+
+async fn read_page(source: &str, code: &str, response: Result<Response>) -> Result<Page> {
+    let mut response = response?;
     let status = response.status_code();
-    let location = response.headers().get("Location")?.unwrap_or_default();
+    let headers = response.headers();
+    let location = headers.get("Location")?.unwrap_or_default();
+    let cost = headers.get("Scrape.do-Request-Cost")?.unwrap_or_default();
+    let left = headers
+        .get("Scrape.do-Remaining-Credits")?
+        .unwrap_or_default();
     let page = read(&String::from_utf8_lossy(&response.bytes().await?));
     let outcome = match &page {
         Page::Found(_) => "found",
         Page::Removed => "removed",
         Page::Empty => "empty",
     };
-    console_log!("instagram fetch {code}: {status} {outcome} {location}");
+    console_log!("{source} fetch {code}: {status} {outcome} {location} cost={cost} left={left}");
     Ok(page)
+}
+
+/// Instagram directly, then through Scrape.do if that gave nothing usable.
+async fn fetch_post(code: &str, env: &Env) -> Result<Page> {
+    let path = format!("/p/{code}/embed/captioned/");
+    match read_page("instagram", code, instagram(&path, Method::Get).await).await {
+        Ok(Page::Empty) => {}
+        Ok(page) => return Ok(page),
+        Err(e) => console_error!("instagram fetch {code} failed: {e}"),
+    }
+    read_page("scrape.do", code, scrape_do(&path, env).await).await
 }
 
 /// KV first, then Instagram. `None` means Instagram gave no usable answer.
@@ -108,7 +142,7 @@ async fn load_post(code: &str, env: &Env, ctx: &Context) -> Result<Option<Entry>
         Err(e) => console_error!("KV read failed: {e}"),
     }
 
-    let post = match fetch_post(code).await {
+    let post = match fetch_post(code, env).await {
         Ok(Page::Found(mut post)) => {
             // The host Instagram returns is a cache near this server, not near the viewer.
             let Some((_, path, query)) = split_url(&post.media_url) else {
@@ -156,10 +190,19 @@ fn redirect(to: &str, ttl: u64) -> Result<Response> {
 }
 
 /// Finds the post behind a share link, as a path on this site.
-async fn resolve_share(path: &str) -> Result<Option<String>> {
+async fn resolve_share(path: &str, env: &Env) -> Result<Option<String>> {
     let response = instagram(path, Method::Head).await?;
     console_log!("instagram share {path}: {}", response.status_code());
-    let Some(location) = response.headers().get("Location")? else {
+    let mut location = response.headers().get("Location")?;
+    // Instagram's rate limit. Other failures are bad links, which aren't worth a credit.
+    if location.as_ref().is_some_and(|l| l.contains("is_from_rle")) {
+        let response = scrape_do(path, env).await?;
+        console_log!("scrape.do share {path}: {}", response.status_code());
+        location = response
+            .headers()
+            .get("Scrape.do-Target-Redirected-Location")?;
+    }
+    let Some(location) = location else {
         return Ok(None);
     };
     let path = split_url(&location).map_or(location.as_str(), |(_, path, _)| path);
@@ -179,7 +222,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         Route::Post(code) => (code, false),
         Route::Media(code) => (code, true),
         Route::Share => {
-            let found = resolve_share(path).await.unwrap_or_else(|e| {
+            let found = resolve_share(path, &env).await.unwrap_or_else(|e| {
                 console_error!("share lookup failed: {e}");
                 None
             });

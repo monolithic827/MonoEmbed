@@ -12,7 +12,10 @@ A Rust Cloudflare Worker. Post data is cached in KV, so Instagram is contacted a
 rustup target add wasm32-unknown-unknown
 cargo install "worker-build@^0.10"
 pnpm dlx wrangler login
+pnpm dlx wrangler secret put SCRAPE_DO_TOKEN
 ```
+
+When Instagram rate limits the Worker, the post is fetched through [Scrape.do](https://scrape.do). To run locally, put `SCRAPE_DO_TOKEN=<token>` in `.env`.
 
 ## Commands
 
