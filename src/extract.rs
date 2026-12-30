@@ -1,4 +1,4 @@
-//! Pulls the post data out of Instagram's `/embed/captioned/` page.
+//! Pulls the post data out of Instagram's pages.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,7 @@ struct Gql {
 struct Node {
     owner: Option<Owner>,
     text: Option<String>,
+    is_video: Option<bool>,
     video_url: Option<String>,
     display_url: Option<String>,
     dimensions: Option<Dimensions>,
@@ -59,6 +60,9 @@ pub struct Post {
     pub caption: String,
     pub media_url: String,
     pub is_video: bool,
+    /// It is a video, but Instagram only gave us its image.
+    #[serde(default)]
+    pub video_withheld: bool,
     pub width: Option<u64>,
     pub height: Option<u64>,
 }
@@ -72,7 +76,8 @@ pub enum Page {
     Empty,
 }
 
-pub fn read(html: &str) -> Page {
+/// Reads the `/embed/captioned/` page.
+pub fn read_embed(html: &str) -> Page {
     // Videos and carousels carry JSON; single photos only have markup.
     if let Some(post) = from_json(html).or_else(|| from_markup(html)) {
         Page::Found(post)
@@ -81,6 +86,39 @@ pub fn read(html: &str) -> Page {
     } else {
         Page::Empty
     }
+}
+
+/// Reads the normal post page, which also works for posts that can't be embedded.
+pub fn read_post_page(html: &str) -> Page {
+    if let Some(post) = from_tags(html) {
+        Page::Found(post)
+    } else if html.contains(">Instagram</title>") {
+        Page::Removed
+    } else {
+        Page::Empty
+    }
+}
+
+fn from_tags(html: &str) -> Option<Post> {
+    let tag = |name: &str| {
+        let value = html.split_once(&format!("\"{name}\" content=\""))?.1;
+        Some(unescape(value.split('"').next()?))
+    };
+    // "Name (@username) • Instagram reel"
+    let title = tag("twitter:title")?;
+    let username = title.rsplit_once("(@")?.1.split(')').next()?;
+    // "Name on Instagram: "caption""
+    let title = tag("og:title").unwrap_or_default();
+    let caption = title.split_once(" on Instagram: \"").map_or("", |t| t.1);
+    Some(Post {
+        username: username.to_owned(),
+        caption: caption.strip_suffix('"').unwrap_or(caption).to_owned(),
+        media_url: tag("og:image")?,
+        is_video: false,
+        video_withheld: tag("og:url").is_some_and(|url| url.contains("/reel/")),
+        width: None,
+        height: None,
+    })
 }
 
 fn from_markup(html: &str) -> Option<Post> {
@@ -101,6 +139,7 @@ fn from_markup(html: &str) -> Option<Post> {
         caption: to_text(caption),
         media_url: unescape(src),
         is_video: false,
+        video_withheld: false,
         width: None,
         height: None,
     })
@@ -182,6 +221,7 @@ fn from_json(html: &str) -> Option<Post> {
         username,
         caption: caption.trim().to_owned(),
         is_video: video.is_some(),
+        video_withheld: video.is_none() && item.is_video == Some(true),
         media_url: video.or(item.display_url.filter(|s| !s.is_empty()))?,
         width: item.dimensions.as_ref().and_then(|d| d.width),
         height: item.dimensions.as_ref().and_then(|d| d.height),
@@ -200,7 +240,7 @@ mod tests {
     }
 
     fn found(html: &str) -> Post {
-        match read(html) {
+        match read_embed(html) {
             Page::Found(post) => post,
             other => panic!("{other:?}"),
         }
@@ -223,9 +263,10 @@ mod tests {
     #[test]
     fn a_video_instagram_withholds_becomes_an_image() {
         let post = found(&page(
-            r#"{"gql_data":{"shortcode_media":{"display_url":"i","video_url":null,"owner":{"username":"a"}}}}"#,
+            r#"{"gql_data":{"shortcode_media":{"display_url":"i","is_video":true,"video_url":null,"owner":{"username":"a"}}}}"#,
         ));
         assert_eq!((post.media_url.as_str(), post.is_video), ("i", false));
+        assert!(post.video_withheld);
     }
 
     #[test]
@@ -240,11 +281,35 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_post_that_cannot_be_embedded() {
+        let html = r#"<title>Instagram</title>
+            <meta name="twitter:title" content="N (x) (&#064;a_b) &#x2022; Instagram reel" />
+            <meta property="og:title" content="N on Instagram: &quot;say &quot;hi&quot;
+bye&quot;" />
+            <meta property="og:image" content="https://i/1.jpg?a&amp;b" />
+            <meta property="og:url" content="https://www.instagram.com/a_b/reel/X/" />"#;
+        let Page::Found(post) = read_post_page(html) else {
+            panic!("not found");
+        };
+        assert_eq!(post.username, "a_b");
+        assert_eq!(post.caption, "say \"hi\"\nbye");
+        assert_eq!(post.media_url, "https://i/1.jpg?a&b");
+        assert!(post.video_withheld && !post.is_video);
+
+        assert_eq!(read_post_page("<title>Instagram</title>"), Page::Removed);
+        // A redirect to the login page has no body.
+        assert_eq!(read_post_page(""), Page::Empty);
+    }
+
+    #[test]
     fn tells_removed_posts_from_missing_data() {
-        assert_eq!(read(r#"<div class="EmbedBrokenMedia">"#), Page::Removed);
-        assert_eq!(read("<html>login</html>"), Page::Empty);
         assert_eq!(
-            read(&page(r#"{"gql_data":{"shortcode_media":null}}"#)),
+            read_embed(r#"<div class="EmbedBrokenMedia">"#),
+            Page::Removed
+        );
+        assert_eq!(read_embed("<html>login</html>"), Page::Empty);
+        assert_eq!(
+            read_embed(&page(r#"{"gql_data":{"shortcode_media":null}}"#)),
             Page::Empty
         );
     }

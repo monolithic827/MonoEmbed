@@ -4,7 +4,8 @@ use crate::extract::Post;
 
 const MAX_DESCRIPTION: usize = 250;
 
-pub fn page(code: &str, origin: &str, post: Option<&Post>) -> String {
+/// Without a post, shows the reason why.
+pub fn page(code: &str, origin: &str, post: std::result::Result<&Post, &str>) -> String {
     let link = format!("https://www.instagram.com/p/{code}/");
     let mut tags = String::new();
     let mut meta = |attr: &str, key: &str, value: &str| {
@@ -12,13 +13,25 @@ pub fn page(code: &str, origin: &str, post: Option<&Post>) -> String {
     };
     meta("property", "og:site_name", "MonoEmbed");
     meta("property", "og:url", &link);
+    let post = match post {
+        Ok(post) => Some(post),
+        Err(reason) => {
+            meta("property", "og:title", "No preview available");
+            meta("property", "og:description", reason);
+            None
+        }
+    };
     if let Some(post) = post {
         let media = format!("{origin}/media/{code}");
         let title = format!("@{}", post.username);
         meta("name", "theme-color", "#CE0071");
         meta("property", "og:title", &title);
         meta("name", "twitter:title", &title);
-        meta("property", "og:description", &shorten(&post.caption));
+        let mut description = shorten(&post.caption);
+        if post.video_withheld {
+            description = format!("▶ Open on Instagram to watch this video\n\n{description}");
+        }
+        meta("property", "og:description", description.trim_end());
         if post.is_video {
             let width = post.width.unwrap_or(0).to_string();
             let height = post.height.unwrap_or(0).to_string();
@@ -70,13 +83,19 @@ mod tests {
             caption: "\"><script>x</script>".into(),
             media_url: "m".into(),
             is_video: false,
+            video_withheld: true,
             width: None,
             height: None,
         };
-        let html = page("X", "https://e", Some(&post));
+        let html = page("X", "https://e", Ok(&post));
         assert!(html.contains("&quot;&gt;&lt;script&gt;"));
         assert!(!html.contains("<script"));
         assert!(html.contains("og:image\" content=\"https://e/media/X\""));
+        assert!(html.contains("▶ Open on Instagram"));
+
+        let html = page("X", "https://e", Err("gone"));
+        assert!(html.contains("og:description\" content=\"gone\""));
+        assert!(!html.contains("og:image"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 mod extract;
 mod view;
 
-use extract::{Page, Post, read};
+use extract::{Page, Post, read_embed, read_post_page};
 use serde::{Deserialize, Serialize};
 use worker::*;
 
@@ -103,7 +103,12 @@ async fn scrape_do(path: &str, env: &Env) -> Result<Response> {
     Fetch::Request(request).send().await
 }
 
-async fn read_page(source: &str, code: &str, response: Result<Response>) -> Result<Page> {
+async fn read_page(
+    source: &str,
+    path: &str,
+    read: fn(&str) -> Page,
+    response: Result<Response>,
+) -> Result<Page> {
     let mut response = response?;
     let status = response.status_code();
     let headers = response.headers();
@@ -118,19 +123,28 @@ async fn read_page(source: &str, code: &str, response: Result<Response>) -> Resu
         Page::Removed => "removed",
         Page::Empty => "empty",
     };
-    console_log!("{source} fetch {code}: {status} {outcome} {location} cost={cost} left={left}");
+    console_log!("{source} fetch {path}: {status} {outcome} {location} cost={cost} left={left}");
     Ok(page)
 }
 
 /// Instagram directly, then through Scrape.do if that gave nothing usable.
-async fn fetch_post(code: &str, env: &Env) -> Result<Page> {
-    let path = format!("/p/{code}/embed/captioned/");
-    match read_page("instagram", code, instagram(&path, Method::Get).await).await {
+async fn fetch_page(path: &str, read: fn(&str) -> Page, env: &Env) -> Result<Page> {
+    let direct = instagram(path, Method::Get).await;
+    match read_page("instagram", path, read, direct).await {
         Ok(Page::Empty) => {}
         Ok(page) => return Ok(page),
-        Err(e) => console_error!("instagram fetch {code} failed: {e}"),
+        Err(e) => console_error!("instagram fetch {path} failed: {e}"),
     }
-    read_page("scrape.do", code, scrape_do(&path, env).await).await
+    read_page("scrape.do", path, read, scrape_do(path, env).await).await
+}
+
+async fn fetch_post(code: &str, env: &Env) -> Result<Page> {
+    let embed = fetch_page(&format!("/p/{code}/embed/captioned/"), read_embed, env).await?;
+    if embed != Page::Removed {
+        return Ok(embed);
+    }
+    // The embed also says "removed" for public posts that just can't be embedded.
+    fetch_page(&format!("/p/{code}/"), read_post_page, env).await
 }
 
 /// KV first, then Instagram. `None` means Instagram gave no usable answer.
@@ -238,15 +252,21 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let ttl = entry.as_ref().map_or(FAILED_TTL, |e| {
         e.expires.saturating_sub(now()).max(FAILED_TTL)
     });
-    let post = entry.as_ref().and_then(|e| e.post.as_ref());
+    let post = match &entry {
+        Some(entry) => entry
+            .post
+            .as_ref()
+            .ok_or("This post is private or was removed, or the link is wrong."),
+        None => Err("Instagram isn't responding right now. Try again in a minute."),
+    };
     if !is_media {
         let origin = format!("https://{host}");
         let html = view::page(code, &origin, post);
         return cached(Response::from_html(html)?, ttl);
     }
     match post {
-        Some(post) => redirect(&post.media_url, ttl),
-        None => cached(Response::error("Media not found", 404)?, ttl),
+        Ok(post) => redirect(&post.media_url, ttl),
+        Err(_) => cached(Response::error("Media not found", 404)?, ttl),
     }
 }
 
@@ -297,6 +317,7 @@ mod tests {
             caption: String::new(),
             media_url: "https://i/1.mp4?x=1&oe=6000&y=2".into(),
             is_video: true,
+            video_withheld: false,
             width: None,
             height: None,
         };
