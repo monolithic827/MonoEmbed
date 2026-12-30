@@ -7,6 +7,8 @@ use worker::*;
 
 const INSTAGRAM: &str = "https://www.instagram.com";
 const USER_AGENT: &str = "MonoEmbed/1.0";
+/// Without this, the normal post page leaves out the video.
+const ACCEPT: &str = "text/html,application/xhtml+xml";
 const HOUR: u64 = 3600;
 /// Failed lookups are remembered briefly, so retries stay few but recovery is quick.
 const FAILED_TTL: u64 = 60;
@@ -77,6 +79,7 @@ async fn instagram(path: &str, method: Method) -> Result<Response> {
     let headers = Headers::new();
     // Browser user agents get an empty app shell; plain clients get the data.
     headers.set("User-Agent", USER_AGENT)?;
+    headers.set("Accept", ACCEPT)?;
     let mut init = RequestInit::new();
     init.with_method(method)
         .with_headers(headers)
@@ -96,6 +99,7 @@ async fn scrape_do(path: &str, env: &Env) -> Result<Response> {
     );
     let headers = Headers::new();
     headers.set("User-Agent", USER_AGENT)?;
+    headers.set("Accept", ACCEPT)?;
     let mut init = RequestInit::new();
     init.with_headers(headers)
         .with_redirect(RequestRedirect::Manual);
@@ -140,11 +144,22 @@ async fn fetch_page(path: &str, read: fn(&str) -> Page, env: &Env) -> Result<Pag
 
 async fn fetch_post(code: &str, env: &Env) -> Result<Page> {
     let embed = fetch_page(&format!("/p/{code}/embed/captioned/"), read_embed, env).await?;
-    if embed != Page::Removed {
+    let incomplete = match &embed {
+        Page::Found(post) => post.video_withheld,
+        // The embed also says "removed" for public posts that just can't be embedded.
+        Page::Removed => true,
+        Page::Empty => false,
+    };
+    if !incomplete {
         return Ok(embed);
     }
-    // The embed also says "removed" for public posts that just can't be embedded.
-    fetch_page(&format!("/p/{code}/"), read_post_page, env).await
+    // The normal page has more, but is bigger and rate limited more often.
+    let page = fetch_page(&format!("/p/{code}/"), read_post_page, env).await;
+    match (page, embed) {
+        (Ok(Page::Found(post)), _) => Ok(Page::Found(post)),
+        (_, embed @ Page::Found(_)) => Ok(embed),
+        (page, _) => page,
+    }
 }
 
 /// KV first, then Instagram. `None` means Instagram gave no usable answer.

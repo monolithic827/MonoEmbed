@@ -54,6 +54,29 @@ impl Edges {
     }
 }
 
+/// The post, or a carousel item, in the normal page's JSON.
+#[derive(Deserialize)]
+struct Media {
+    user: Option<Owner>,
+    caption: Option<Caption>,
+    media_type: Option<u8>,
+    video_versions: Option<Vec<Video>>,
+    display_uri: Option<String>,
+    original_width: Option<u64>,
+    original_height: Option<u64>,
+    carousel_media: Option<Vec<Media>>,
+}
+
+#[derive(Deserialize)]
+struct Caption {
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Video {
+    url: String,
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct Post {
     pub username: String,
@@ -90,13 +113,40 @@ pub fn read_embed(html: &str) -> Page {
 
 /// Reads the normal post page, which also works for posts that can't be embedded.
 pub fn read_post_page(html: &str) -> Page {
-    if let Some(post) = from_tags(html) {
+    // The tags have no video, but they are there when Instagram leaves out the JSON.
+    if let Some(post) = from_media(html).or_else(|| from_tags(html)) {
         Page::Found(post)
     } else if html.contains(">Instagram</title>") {
         Page::Removed
     } else {
         Page::Empty
     }
+}
+
+fn from_media(html: &str) -> Option<Post> {
+    const VIDEO: u8 = 2;
+    let json = html.split_once("\"if_not_gated_logged_out\":")?.1;
+    // Reads one value and ignores the rest of the page after it.
+    let mut post = Media::deserialize(&mut serde_json::Deserializer::from_str(json)).ok()?;
+
+    let username = post.user.take()?.username?;
+    let caption = post.caption.take().and_then(|c| c.text).unwrap_or_default();
+    let first = post
+        .carousel_media
+        .take()
+        .and_then(|m| m.into_iter().next());
+    let item = first.unwrap_or(post);
+    let video = item.video_versions.and_then(|v| v.into_iter().next());
+
+    Some(Post {
+        username,
+        caption: caption.trim().to_owned(),
+        is_video: video.is_some(),
+        video_withheld: video.is_none() && item.media_type == Some(VIDEO),
+        media_url: video.map(|v| v.url).or(item.display_uri)?,
+        width: item.original_width,
+        height: item.original_height,
+    })
 }
 
 fn from_tags(html: &str) -> Option<Post> {
@@ -278,6 +328,39 @@ mod tests {
         assert_eq!(post.media_url, "https://i/1.jpg?a&b");
         assert_eq!(post.username, "nasa");
         assert_eq!(post.caption, "A & B\n@moon &bogus; 😀");
+    }
+
+    #[test]
+    fn reads_the_video_from_the_normal_page() {
+        let post = |media: &str| {
+            let html = format!(r#"<script>{{"if_not_gated_logged_out":{media},"x":1}}}}</script>"#);
+            from_media(&html).unwrap()
+        };
+        let video = post(
+            r#"{"user":{"username":"a"},"caption":{"text":"hi"},"media_type":2,"display_uri":"i",
+            "original_width":720,"original_height":1280,"video_versions":[{"url":"https:\/\/v\u0026b"},{"url":"w"}]}"#,
+        );
+        assert_eq!(
+            (video.media_url.as_str(), video.is_video),
+            ("https://v&b", true)
+        );
+        assert_eq!((video.width, video.height), (Some(720), Some(1280)));
+        assert_eq!(
+            (video.username.as_str(), video.caption.as_str()),
+            ("a", "hi")
+        );
+
+        let carousel = post(
+            r#"{"user":{"username":"a"},"caption":null,"media_type":8,"display_uri":"cover",
+            "carousel_media":[{"media_type":1,"display_uri":"i"},{"media_type":2,"video_versions":[{"url":"v"}]}]}"#,
+        );
+        assert_eq!(
+            (carousel.media_url.as_str(), carousel.is_video),
+            ("i", false)
+        );
+        assert!(!carousel.video_withheld);
+
+        assert_eq!(from_media(r#""if_not_gated_logged_out":null"#), None);
     }
 
     #[test]
