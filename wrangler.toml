@@ -2,6 +2,8 @@ name = "monoembed"
 main = "build/index.js"
 compatibility_date = "2026-12-15"
 workers_dev = false
+
+# Deploying your own copy? Replace these with your domain. See the README.
 routes = [
   { pattern = "monoinstagram.com", custom_domain = true },
   { pattern = "www.monoinstagram.com", custom_domain = true },
