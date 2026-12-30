@@ -88,13 +88,14 @@ async fn fetch_post(code: &str) -> Result<Page> {
     let path = format!("/p/{code}/embed/captioned/");
     let mut response = instagram(&path, Method::Get).await?;
     let status = response.status_code();
+    let location = response.headers().get("Location")?.unwrap_or_default();
     let page = read(&String::from_utf8_lossy(&response.bytes().await?));
     let outcome = match &page {
         Page::Found(_) => "found",
         Page::Removed => "removed",
         Page::Empty => "empty",
     };
-    console_log!("instagram fetch {code}: {status} {outcome}");
+    console_log!("instagram fetch {code}: {status} {outcome} {location}");
     Ok(page)
 }
 
