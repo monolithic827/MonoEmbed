@@ -32,6 +32,7 @@ fn split_url(url: &str) -> Option<(&str, &str, &str)> {
 enum Route<'a> {
     Post(&'a str),
     Media(&'a str),
+    Image(&'a str),
     Share,
     Other,
 }
@@ -47,6 +48,7 @@ fn route(path: &str) -> Route<'_> {
     match parts[..] {
         ["share", _] | ["share", _, _] => Route::Share,
         ["media", code] if valid(code) => Route::Media(code),
+        ["image", code] if valid(code) => Route::Image(code),
         ["p" | "reel" | "reels" | "tv", code] | [_, "p" | "reel" | "reels" | "tv", code]
             if valid(code) =>
         {
@@ -178,10 +180,15 @@ async fn load_post(code: &str, env: &Env, ctx: &Context) -> Result<Option<Entry>
     let post = match fetch_post(code, env).await {
         Page::Found(mut post) => {
             // The host Instagram returns is a cache near this server, not near the viewer.
-            let Some((_, path, query)) = split_url(&post.media_url) else {
+            let global = |url: &str| {
+                let (_, path, query) = split_url(url)?;
+                Some(format!("https://scontent.cdninstagram.com{path}{query}"))
+            };
+            let Some(media_url) = global(&post.media_url) else {
                 return Ok(None);
             };
-            post.media_url = format!("https://scontent.cdninstagram.com{path}{query}");
+            post.media_url = media_url;
+            post.image_url = post.image_url.as_deref().and_then(global);
             Some(post)
         }
         Page::Removed => None,
@@ -247,9 +254,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let (host, path, query) = split_url(&url).ok_or("bad request URL")?;
     let original = format!("{INSTAGRAM}{path}{query}");
 
-    let (code, is_media) = match route(path) {
-        Route::Post(code) => (code, false),
-        Route::Media(code) => (code, true),
+    let target = route(path);
+    let code = match target {
+        Route::Post(code) | Route::Media(code) | Route::Image(code) => code,
         Route::Share => {
             let found = resolve_share(path, &env).await.unwrap_or_else(|e| {
                 console_error!("share lookup failed: {e}");
@@ -274,13 +281,18 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             .ok_or("This post is private or was removed, or the link is wrong."),
         None => Err("Instagram isn't responding right now. Try again in a minute."),
     };
-    if !is_media {
+    if target == Route::Post(code) {
         let origin = format!("https://{host}");
         let html = view::page(code, &origin, post);
         return cached(Response::from_html(html)?, ttl);
     }
     match post {
-        Ok(post) => redirect(&post.media_url, ttl),
+        Ok(post) => {
+            // A photo is its own still.
+            let image = post.image_url.as_ref();
+            let image = image.filter(|_| target == Route::Image(code));
+            redirect(image.unwrap_or(&post.media_url), ttl)
+        }
         Err(_) => cached(Response::error("Media not found", 404)?, ttl),
     }
 }
@@ -301,6 +313,7 @@ mod tests {
             assert_eq!(route(path), Route::Post("A-_1"), "{path}");
         }
         assert_eq!(route("/media/X"), Route::Media("X"));
+        assert_eq!(route("/image/X"), Route::Image("X"));
         assert_eq!(route("/share/reel/X/"), Route::Share);
         assert_eq!(route("/share/X"), Route::Share);
         for path in [
@@ -331,6 +344,7 @@ mod tests {
             username: "a".into(),
             caption: String::new(),
             media_url: "https://i/1.mp4?x=1&oe=6000&y=2".into(),
+            image_url: None,
             is_video: true,
             video_withheld: false,
             width: None,

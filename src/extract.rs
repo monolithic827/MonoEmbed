@@ -82,12 +82,43 @@ pub struct Post {
     pub username: String,
     pub caption: String,
     pub media_url: String,
+    pub image_url: Option<String>,
     pub is_video: bool,
     /// It is a video, but Instagram only gave us its image.
     #[serde(default)]
     pub video_withheld: bool,
     pub width: Option<u64>,
     pub height: Option<u64>,
+}
+
+impl Post {
+    /// Every parser ends here, so a post looks the same wherever its data came from.
+    fn new(
+        username: String,
+        caption: &str,
+        video: Option<String>,
+        image: Option<String>,
+        should_be_video: bool,
+        (width, height): (Option<u64>, Option<u64>),
+    ) -> Option<Post> {
+        let video = video.filter(|s| !s.is_empty());
+        let image = image.filter(|s| !s.is_empty());
+        let is_video = video.is_some();
+        let (media_url, image_url) = match video {
+            Some(video) => (video, image),
+            None => (image?, None),
+        };
+        Some(Post {
+            username,
+            caption: caption.trim().to_owned(),
+            media_url,
+            image_url,
+            is_video,
+            video_withheld: should_be_video && !is_video,
+            width,
+            height,
+        })
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -138,15 +169,14 @@ fn from_media(html: &str) -> Option<Post> {
     let item = first.unwrap_or(post);
     let video = item.video_versions.and_then(|v| v.into_iter().next());
 
-    Some(Post {
+    Post::new(
         username,
-        caption: caption.trim().to_owned(),
-        is_video: video.is_some(),
-        video_withheld: video.is_none() && item.media_type == Some(VIDEO),
-        media_url: video.map(|v| v.url).or(item.display_uri)?,
-        width: item.original_width,
-        height: item.original_height,
-    })
+        &caption,
+        video.map(|v| v.url),
+        item.display_uri,
+        item.media_type == Some(VIDEO),
+        (item.original_width, item.original_height),
+    )
 }
 
 fn from_tags(html: &str) -> Option<Post> {
@@ -160,15 +190,14 @@ fn from_tags(html: &str) -> Option<Post> {
     // "Name on Instagram: "caption""
     let title = tag("og:title").unwrap_or_default();
     let caption = title.split_once(" on Instagram: \"").map_or("", |t| t.1);
-    Some(Post {
-        username: username.to_owned(),
-        caption: caption.strip_suffix('"').unwrap_or(caption).to_owned(),
-        media_url: tag("og:image")?,
-        is_video: false,
-        video_withheld: tag("og:url").is_some_and(|url| url.contains("/reel/")),
-        width: None,
-        height: None,
-    })
+    Post::new(
+        username.to_owned(),
+        caption.strip_suffix('"').unwrap_or(caption),
+        None,
+        tag("og:image"),
+        tag("og:url").is_some_and(|url| url.contains("/reel/")),
+        (None, None),
+    )
 }
 
 fn from_markup(html: &str) -> Option<Post> {
@@ -178,21 +207,20 @@ fn from_markup(html: &str) -> Option<Post> {
     let src = image.split_once(" src=\"")?.1.split('"').next()?;
     let username = after("class=\"UsernameText\"")?.split_once('>')?.1;
     let username = username.split('<').next()?;
-    if src.is_empty() || username.is_empty() {
+    if username.is_empty() {
         return None;
     }
     let caption = after("class=\"CaptionUsername\"")
         .and_then(|s| s.split_once("</a>"))
         .map_or("", |(_, s)| s.split("<div").next().unwrap_or_default());
-    Some(Post {
-        username: unescape(username),
-        caption: to_text(caption),
-        media_url: unescape(src),
-        is_video: false,
-        video_withheld: false,
-        width: None,
-        height: None,
-    })
+    Post::new(
+        unescape(username),
+        &to_text(caption),
+        None,
+        Some(unescape(src)),
+        false,
+        (None, None),
+    )
 }
 
 fn to_text(html: &str) -> String {
@@ -265,17 +293,18 @@ fn from_json(html: &str) -> Option<Post> {
     // shortcut: only the first carousel item is shown, add a collage when people miss the rest
     let first = post.edge_sidecar_to_children.take().and_then(Edges::first);
     let item = first.unwrap_or(post);
-    let video = item.video_url.filter(|s| !s.is_empty());
+    let size = item
+        .dimensions
+        .map_or((None, None), |d| (d.width, d.height));
 
-    Some(Post {
+    Post::new(
         username,
-        caption: caption.trim().to_owned(),
-        is_video: video.is_some(),
-        video_withheld: video.is_none() && item.is_video == Some(true),
-        media_url: video.or(item.display_url.filter(|s| !s.is_empty()))?,
-        width: item.dimensions.as_ref().and_then(|d| d.width),
-        height: item.dimensions.as_ref().and_then(|d| d.height),
-    })
+        &caption,
+        item.video_url,
+        item.display_url,
+        item.is_video == Some(true),
+        size,
+    )
 }
 
 #[cfg(test)]
@@ -306,6 +335,7 @@ mod tests {
                 {"node":{"display_url":"j"}}]}}}}"#,
         ));
         assert_eq!((post.media_url.as_str(), post.is_video), ("v", true));
+        assert_eq!(post.image_url.as_deref(), Some("i"));
         assert_eq!((post.width, post.height), (Some(720), Some(1280)));
         assert_eq!(post.caption, "say \"hi\"");
     }
@@ -344,6 +374,7 @@ mod tests {
             (video.media_url.as_str(), video.is_video),
             ("https://v&b", true)
         );
+        assert_eq!(video.image_url.as_deref(), Some("i"));
         assert_eq!((video.width, video.height), (Some(720), Some(1280)));
         assert_eq!(
             (video.username.as_str(), video.caption.as_str()),
